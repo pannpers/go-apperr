@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	connectv1 "connectrpc.com/connect"
 	"connectrpc.com/connect/v2"
@@ -409,5 +410,166 @@ func TestToConnectCode(t *testing.T) {
 		if got, want := connectv2.ToConnectCode(c).String(), c.String(); got != want {
 			t.Errorf("ToConnectCode(%v) = %v, want %v", c, got, want)
 		}
+	}
+}
+
+func TestNewErrorHandlingInterceptor_RequestCanceled(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// wrap turns the request context's error into the error the handler returns.
+		wrap func(ctxErr error) error
+	}{
+		{
+			name: "context.Canceled",
+			wrap: func(ctxErr error) error { return ctxErr },
+		},
+		{
+			name: "wrapped context.Canceled",
+			wrap: func(ctxErr error) error { return fmt.Errorf("failed to resolve area: %w", ctxErr) },
+		},
+		{
+			name: "AppErr with a server code wrapping context.Canceled",
+			wrap: func(ctxErr error) error { return apperr.Wrap(ctxErr, codes.Internal, "query failed") },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			logger, buf := newTestLogger(t)
+
+			// outerCode records the code an outer interceptor, such as an access log, reads.
+			outerCode := make(chan connect.Code, 1)
+			outer := func(next connect.ServerFunc) connect.ServerFunc {
+				return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+					err := next(ctx, spec, stream)
+					outerCode <- connect.CodeOf(err)
+					return err
+				}
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			received := make(chan struct{})
+			spec := connect.Spec{Procedure: "/TestService/Unary", StreamType: connect.StreamTypeUnary}
+			server := connect.NewServer(outer, connectv2.NewErrorHandlingInterceptor(logger))
+			server.Register(connect.Method{Spec: spec, Handler: func(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+				if err := stream.Receive(&emptypb.Empty{}); err != nil {
+					return err
+				}
+				close(received)
+				<-ctx.Done()
+				return tt.wrap(ctx.Err())
+			}})
+			client := connect.NewClient(connectinprocess.New(server))
+
+			go func() {
+				<-received
+				cancel()
+			}()
+			gotErr := client.CallUnary(ctx, spec, &emptypb.Empty{}, &emptypb.Empty{})
+
+			if got := connect.CodeOf(gotErr); got != connect.CodeCanceled {
+				t.Errorf("client code = %v, want %v (err: %v)", got, connect.CodeCanceled, gotErr)
+			}
+			if got := <-outerCode; got != connect.CodeCanceled {
+				t.Errorf("code seen by the outer interceptor = %v, want %v", got, connect.CodeCanceled)
+			}
+			if logOutput := buf.String(); logOutput != "" {
+				t.Errorf("expected no log output but got: %s", logOutput)
+			}
+		})
+	}
+}
+
+func TestHandleError_ContextErrors(t *testing.T) {
+	t.Parallel()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Unix(0, 0))
+	t.Cleanup(cancelExpired)
+
+	tests := []struct {
+		name            string
+		ctx             context.Context
+		err             error
+		wantCode        connect.Code
+		wantMessage     string
+		wantLogContains []string
+	}{
+		{
+			name:        "not log context.Canceled when the request is canceled",
+			ctx:         canceledCtx,
+			err:         fmt.Errorf("failed to resolve area: %w", context.Canceled),
+			wantCode:    connect.CodeCanceled,
+			wantMessage: "",
+		},
+		{
+			name:            "log context.Canceled as Unknown when the request is not canceled",
+			ctx:             context.Background(),
+			err:             fmt.Errorf("failed to resolve area: %w", context.Canceled),
+			wantCode:        connect.CodeUnknown,
+			wantMessage:     "internal server error",
+			wantLogContains: []string{"unhandled error occurred", "context canceled"},
+		},
+		{
+			name:            "log context.DeadlineExceeded as Unknown when the request deadline has passed",
+			ctx:             expiredCtx,
+			err:             fmt.Errorf("search artist: %w", context.DeadlineExceeded),
+			wantCode:        connect.CodeUnknown,
+			wantMessage:     "internal server error",
+			wantLogContains: []string{"unhandled error occurred", "context deadline exceeded"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			v2Logger, v2Buf := newTestLogger(t)
+			v2Err := connectv2.HandleError(tt.ctx, tt.err, v2Logger)
+			v1Logger, v1Buf := newTestLogger(t)
+			v1Err := apperrconnect.HandleError(tt.ctx, tt.err, v1Logger)
+
+			var connectErr *connect.Error
+			if !errors.As(v2Err, &connectErr) {
+				t.Fatalf("expected *connect.Error, got: %T", v2Err)
+			}
+			if connectErr.Code() != tt.wantCode {
+				t.Errorf("code = %v, want %v", connectErr.Code(), tt.wantCode)
+			}
+			if connectErr.Message() != tt.wantMessage {
+				t.Errorf("message = %q, want %q", connectErr.Message(), tt.wantMessage)
+			}
+			if !errors.Is(v2Err, tt.err) {
+				t.Errorf("errors.Is(err, original) = false, want true")
+			}
+
+			var v1ConnectErr *connectv1.Error
+			if !errors.As(v1Err, &v1ConnectErr) {
+				t.Fatalf("v1 HandleError did not return a *connect.Error, got: %T", v1Err)
+			}
+			if got, want := uint32(v1ConnectErr.Code()), uint32(tt.wantCode); got != want {
+				t.Errorf("v1 code = %v, want %v", v1ConnectErr.Code(), tt.wantCode)
+			}
+			if v1ConnectErr.Message() != tt.wantMessage {
+				t.Errorf("v1 message = %q, want %q", v1ConnectErr.Message(), tt.wantMessage)
+			}
+
+			for _, buf := range []*bytes.Buffer{v2Buf, v1Buf} {
+				logOutput := buf.String()
+				if len(tt.wantLogContains) == 0 && logOutput != "" {
+					t.Errorf("expected no log output but got: %s", logOutput)
+				}
+				for _, want := range tt.wantLogContains {
+					if !strings.Contains(logOutput, want) {
+						t.Errorf("log output should contain %q, got: %s", want, logOutput)
+					}
+				}
+			}
+		})
 	}
 }

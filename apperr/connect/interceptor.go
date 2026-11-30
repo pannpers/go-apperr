@@ -99,6 +99,9 @@ func NewErrorHandlingInterceptor(logger Logger) connect.UnaryInterceptorFunc {
 //
 // Error Handling:
 //   - If err is nil, returns nil
+//   - If the request was canceled (ctx is canceled) and err wraps [context.Canceled],
+//     returns Canceled with an empty message and does not log it, because the
+//     client gave up on the call and the server did nothing wrong
 //   - If err is an AppErr, converts it to the appropriate Connect error code
 //   - If err is a *connect.Error, preserves the original code and logs only server errors
 //   - Otherwise, treats it as Unknown error and logs it
@@ -146,6 +149,10 @@ func HandleError(ctx context.Context, err error, logger Logger, attrs ...slog.At
 		return nil
 	}
 
+	if isRequestCanceled(ctx, err) {
+		return connect.NewError(connect.CodeCanceled, nil)
+	}
+
 	var appErr *apperr.AppErr
 	if errors.As(err, &appErr) {
 		if appErr.Code.IsServerError() {
@@ -168,6 +175,18 @@ func HandleError(ctx context.Context, err error, logger Logger, attrs ...slog.At
 	// For non-AppErr, non-connect.Error errors, treat as unknown error
 	logger.Error(ctx, "unhandled error occurred", err, attrs...)
 	return connect.NewError(connect.CodeUnknown, errInternal)
+}
+
+// isRequestCanceled reports whether err comes from the request being canceled,
+// typically because the client closed the connection or canceled the call.
+//
+// err alone is not enough: code can cancel a context it created itself while the
+// client is still waiting, and that is a server bug worth logging. Requiring ctx,
+// the request context, to be canceled as well rules that case out.
+// [context.DeadlineExceeded] is not treated this way, because a deadline can be
+// the server's own timeout.
+func isRequestCanceled(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled)
 }
 
 // isServerErrorCode determines if a connect.Code represents a server error.

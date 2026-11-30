@@ -75,6 +75,9 @@ func NewErrorHandlingInterceptor(logger Logger) connect.ServerInterceptor {
 //
 // The client-visible code and message are the same as those of the v1 HandleError:
 //   - nil: returns nil.
+//   - An error wrapping [context.Canceled] while ctx (the request context) is canceled:
+//     returns Canceled with an empty message and does not log it, because the client
+//     gave up on the call and the server did nothing wrong.
 //   - AppErr with a client code: returns the AppErr's code and its Error() text as the message.
 //   - AppErr with a server code: logs it and returns its code with a generic "internal server error" message.
 //   - *connect.Error: returns it unchanged and logs it if its code is a server error.
@@ -92,6 +95,13 @@ func NewErrorHandlingInterceptor(logger Logger) connect.ServerInterceptor {
 func HandleError(ctx context.Context, err error, logger Logger, attrs ...slog.Attr) error {
 	if err == nil {
 		return nil
+	}
+
+	if isRequestCanceled(ctx, err) {
+		// Build the *connect.Error here rather than returning err: outer interceptors,
+		// such as access logging and tracing, read the code with [connect.CodeOf],
+		// which reports Unknown for an error that is not a *connect.Error.
+		return connect.NewError(connect.CodeCanceled, "").WithCause(err)
 	}
 
 	var appErr *apperr.AppErr
@@ -117,6 +127,18 @@ func HandleError(ctx context.Context, err error, logger Logger, attrs ...slog.At
 	// For non-AppErr, non-connect.Error errors, treat as unknown error
 	logger.Error(ctx, "unhandled error occurred", err, attrs...)
 	return connect.NewError(connect.CodeUnknown, internalErrorMessage).WithCause(err)
+}
+
+// isRequestCanceled reports whether err comes from the request being canceled,
+// typically because the client closed the connection or canceled the call.
+//
+// err alone is not enough: code can cancel a context it created itself while the
+// client is still waiting, and that is a server bug worth logging. Requiring ctx,
+// the request context, to be canceled as well rules that case out.
+// [context.DeadlineExceeded] is not treated this way, because a deadline can be
+// the server's own timeout.
+func isRequestCanceled(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled)
 }
 
 // ToConnectCode converts a [codes.Code] to a Connect v2 [connect.Code].

@@ -211,10 +211,17 @@ Both packages send clients the same code and message for the same error:
 
 | Error returned by the handler | Code sent to the client | Message sent to the client | Logged |
 | --- | --- | --- | --- |
+| any error wrapping `context.Canceled`, while the request context is canceled | `Canceled` | empty | No |
 | `AppErr` with a client code | the AppErr's code | `AppErr.Error()`, e.g. `invalid input (invalid_argument)` | No |
 | `AppErr` with a server code | the AppErr's code | `internal server error` | Yes |
 | `*connect.Error` | unchanged | unchanged | If its code is a server error |
 | any other error | `Unknown` | `internal server error` | Yes |
+
+A canceled request means the client gave up on the call (it closed the tab or lost the network), so it is
+not logged as a server error. The first row applies only while the request context itself is canceled: a
+`context.Canceled` from a context the server canceled on its own, while the client still waits, falls
+through to the other rows and is logged. `context.DeadlineExceeded` has no such row, because a deadline
+can be the server's own timeout.
 
 In v2, the original error is attached with `(*connect.Error).WithCause`, so `errors.Is` and `errors.As`
 still find it in server-side code (for example, another interceptor). The cause is never sent to clients.
